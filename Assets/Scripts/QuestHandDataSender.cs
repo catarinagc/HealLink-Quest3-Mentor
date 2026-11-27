@@ -185,6 +185,40 @@ public sealed class QuestHandDataSender : MonoBehaviour
     [Tooltip("If matching fails, keep using the last good depth for this long, then skip the point.")]
     public float strokeDepthHoldSeconds = 0.3f;
 
+    [Header("Stroke depth outlier rejection")]
+    [Tooltip("A new depth differing from the smoothed depth by more than this fraction is treated as an outlier.")]
+    public float strokeDepthMaxJumpFraction = 0.2f;
+    [Tooltip("If outliers persist this many samples in a row, accept them as a real depth change.")]
+    public int strokeDepthOutliersToAccept = 3;
+    [Tooltip("Largest depth change (m) allowed between two consecutive stroke points.")]
+    public float strokeDepthMaxStep = 0.05f;
+
+    [Header("Depth fallback (blank walls, stroke start)")]
+    public bool useDepthFallback = true;
+    [Tooltip("When direct matching fails, sample points around the target and use their median depth.")]
+    public bool probeNeighborhoodForDepth = true;
+    [Tooltip("Probe ring radius in texture UV units (0.08 is roughly 8% of the image width).")]
+    public float probeRadiusUV = 0.08f;
+    [Tooltip("Minimum seconds between neighbourhood probes (they are expensive).")]
+    public float probeIntervalSeconds = 0.25f;
+    [Tooltip("How long a probe result stays valid.")]
+    public float probeCacheSeconds = 1f;
+    [Tooltip("How long the last good depth (from any stroke) can be reused as a fallback.")]
+    public float fallbackMemorySeconds = 30f;
+    [Tooltip("Depth in metres used when there is no data at all. Set to where your trainee usually works.")]
+    public float defaultStrokeRange = 1.5f;
+
+    private float lastGoodRange;
+    private float lastGoodRangeTime = -999f;
+    private bool usingFallbackDepth;
+    private float probeRange;
+    private float probeTime = -999f;
+    private float nextProbeTime;
+    private readonly float[] probeHits = new float[16];
+
+    private int consecutiveDepthOutliers;
+
+
     private float lastRangeMetric;
     private PoseData lastSentPose;
     private PoseData queuedPoint;
@@ -683,6 +717,8 @@ public sealed class QuestHandDataSender : MonoBehaviour
             hasCurrentPinchDepthPoint = false;
             hasSmoothedStrokeRange = false;
             rangeHistoryCount = 0;
+            consecutiveDepthOutliers = 0;
+            usingFallbackDepth = false;
             EndActiveLeftPinchStroke();
             return;
         }
@@ -978,52 +1014,263 @@ public sealed class QuestHandDataSender : MonoBehaviour
         return tmp[rangeHistoryCount / 2];
     }
 
+    //private bool TryGetStrokeRange(float u, float vTex, Vector3 cameraDir, out float range)
+    //{
+    //    range = 0f;
+    //    float now = Time.unscaledTime;
+    //    bool ok = false;
+    //    float measured = 0f;
+
+    //    PassthroughFrameReceiver rx = remoteView.receiver;
+    //    float dPx, halfWidthPx;
+    //    if (rx != null && rx.TryGetDisparityPx(u, vTex, out dPx, out halfWidthPx))
+    //    {
+    //        // focal length expressed in pixels of ONE eye image
+    //        float fxHalf = remoteView.focal.x * (halfWidthPx / remoteView.sensorRes.x);
+    //        float z = fxHalf * remoteView.cameraBaseline / dPx;          // depth along the optical axis
+    //        measured = z / Mathf.Max(0.2f, cameraDir.z);                 // range along the ray
+    //        ok = IsFinite(measured) && measured >= strokeMinRange && measured <= strokeMaxRange;
+    //    }
+
+    //    if (ok)
+    //    {
+    //        smoothedStrokeRange = hasSmoothedStrokeRange
+    //            ? Mathf.Lerp(smoothedStrokeRange, measured, strokeDepthSmoothing)
+    //            : measured;
+    //        hasSmoothedStrokeRange = true;
+    //        lastValidStrokeRangeTime = now;
+    //        //range = smoothedStrokeRange;
+    //        //return true;
+
+    //        float filtered = FilterRange(measured);
+    //        if (hasSmoothedStrokeRange && Mathf.Abs(filtered - smoothedStrokeRange) > 0.25f * smoothedStrokeRange)
+    //        {
+    //            // sudden jump (likely an edge): hold the previous depth instead
+    //            range = smoothedStrokeRange;
+    //            return true;
+    //        }
+    //        measured = filtered;
+    //    }
+
+    //    if (hasSmoothedStrokeRange && now - lastValidStrokeRangeTime <= strokeDepthHoldSeconds)
+    //    {
+    //        range = smoothedStrokeRange;
+    //        return true;
+    //    }
+
+    //    return false;   // no depth: skip this point instead of drawing it at the wrong place
+    //}
+
+    private bool TryMeasureRange(float u, float vTex, float dirZ, out float measured)
+    {
+        measured = 0f;
+        PassthroughFrameReceiver rx = remoteView.receiver;
+        float dPx, halfWidthPx;
+        if (rx == null || !rx.TryGetDisparityPx(u, vTex, out dPx, out halfWidthPx)) return false;
+
+        float fxHalf = remoteView.focal.x * (halfWidthPx / remoteView.sensorRes.x);
+        float z = fxHalf * remoteView.cameraBaseline / dPx;
+        measured = z / Mathf.Max(0.2f, dirZ);
+        return IsFinite(measured) && measured >= strokeMinRange && measured <= strokeMaxRange;
+    }
+
+    private bool TryProbeNeighborhood(float u, float vTex, float dirZ, out float range)
+    {
+        float now = Time.unscaledTime;
+        range = probeRange;
+
+        // Cached result still fresh
+        if (now - probeTime <= probeCacheSeconds) return true;
+        // Throttle: no new probe yet
+        if (now < nextProbeTime) return false;
+        nextProbeTime = now + Mathf.Max(0.05f, probeIntervalSeconds);
+
+        int count = 0;
+        for (int ring = 1; ring <= 2; ring++)
+        {
+            float r = probeRadiusUV * ring;
+            for (int k = 0; k < 8; k++)
+            {
+                float a = k * Mathf.PI * 0.25f;
+                float pu = u + Mathf.Cos(a) * r;
+                float pv = vTex + Mathf.Sin(a) * r;
+                if (pu < 0f || pu > 1f || pv < 0f || pv > 1f) continue;
+
+                float m;
+                if (TryMeasureRange(pu, pv, dirZ, out m)) probeHits[count++] = m;
+            }
+        }
+
+        if (count < 2) return false;     // not enough support to trust it
+
+        float[] tmp = new float[count];
+        Array.Copy(probeHits, tmp, count);
+        Array.Sort(tmp);
+        probeRange = tmp[count / 2];
+        probeTime = now;
+        range = probeRange;
+        return true;
+    }
+
     private bool TryGetStrokeRange(float u, float vTex, Vector3 cameraDir, out float range)
     {
         range = 0f;
         float now = Time.unscaledTime;
-        bool ok = false;
-        float measured = 0f;
+        float measured;
+        bool ok = TryMeasureRange(u, vTex, cameraDir.z, out measured);
 
-        PassthroughFrameReceiver rx = remoteView.receiver;
-        float dPx, halfWidthPx;
-        if (rx != null && rx.TryGetDisparityPx(u, vTex, out dPx, out halfWidthPx))
+        if (ok)
         {
-            // focal length expressed in pixels of ONE eye image
-            float fxHalf = remoteView.focal.x * (halfWidthPx / remoteView.sensorRes.x);
-            float z = fxHalf * remoteView.cameraBaseline / dPx;          // depth along the optical axis
-            measured = z / Mathf.Max(0.2f, cameraDir.z);                 // range along the ray
-            ok = IsFinite(measured) && measured >= strokeMinRange && measured <= strokeMaxRange;
+            if (usingFallbackDepth)
+            {
+                // Real data after a fallback: restart the filter, skip the outlier check,
+                // and let the step limiter glide from the fallback depth to the real one.
+                usingFallbackDepth = false;
+                rangeHistoryCount = 0;
+                consecutiveDepthOutliers = 0;
+            }
+            else if (hasSmoothedStrokeRange &&
+                     Mathf.Abs(measured - smoothedStrokeRange) > strokeDepthMaxJumpFraction * smoothedStrokeRange)
+            {
+                consecutiveDepthOutliers++;
+                if (consecutiveDepthOutliers < strokeDepthOutliersToAccept)
+                {
+                    ok = false;
+                }
+                else
+                {
+                    rangeHistoryCount = 0;
+                    hasSmoothedStrokeRange = false;
+                    consecutiveDepthOutliers = 0;
+                }
+            }
+            else
+            {
+                consecutiveDepthOutliers = 0;
+            }
         }
 
         if (ok)
         {
-            smoothedStrokeRange = hasSmoothedStrokeRange
-                ? Mathf.Lerp(smoothedStrokeRange, measured, strokeDepthSmoothing)
-                : measured;
+            float filtered = FilterRange(measured);
+            float target = hasSmoothedStrokeRange
+                ? Mathf.Lerp(smoothedStrokeRange, filtered, strokeDepthSmoothing)
+                : filtered;
+
+            if (hasSmoothedStrokeRange)
+                target = smoothedStrokeRange + Mathf.Clamp(target - smoothedStrokeRange,
+                                                           -strokeDepthMaxStep, strokeDepthMaxStep);
+
+            smoothedStrokeRange = target;
             hasSmoothedStrokeRange = true;
             lastValidStrokeRangeTime = now;
-            //range = smoothedStrokeRange;
-            //return true;
-
-            float filtered = FilterRange(measured);
-            if (hasSmoothedStrokeRange && Mathf.Abs(filtered - smoothedStrokeRange) > 0.25f * smoothedStrokeRange)
-            {
-                // sudden jump (likely an edge): hold the previous depth instead
-                range = smoothedStrokeRange;
-                return true;
-            }
-            measured = filtered;
+            lastGoodRange = smoothedStrokeRange;
+            lastGoodRangeTime = now;
+            range = smoothedStrokeRange;
+            return true;
         }
 
-        if (hasSmoothedStrokeRange && now - lastValidStrokeRangeTime <= strokeDepthHoldSeconds)
+        // 1) Hold the last good depth briefly (only while on real data)
+        if (hasSmoothedStrokeRange && !usingFallbackDepth &&
+            now - lastValidStrokeRangeTime <= strokeDepthHoldSeconds)
         {
             range = smoothedStrokeRange;
             return true;
         }
 
-        return false;   // no depth: skip this point instead of drawing it at the wrong place
+        if (!useDepthFallback) return false;
+
+        // 2) Neighbourhood probe, 3) last good depth from any stroke, 4) fixed default
+        float fallback;
+        if (!(probeNeighborhoodForDepth && TryProbeNeighborhood(u, vTex, cameraDir.z, out fallback)))
+        {
+            fallback = (now - lastGoodRangeTime <= fallbackMemorySeconds)
+                ? lastGoodRange
+                : Mathf.Clamp(defaultStrokeRange, strokeMinRange, strokeMaxRange);
+        }
+
+        // Move toward the fallback with the same step limit so the stroke never jumps in depth
+        float next = hasSmoothedStrokeRange
+            ? smoothedStrokeRange + Mathf.Clamp(fallback - smoothedStrokeRange,
+                                                -strokeDepthMaxStep, strokeDepthMaxStep)
+            : fallback;
+
+        smoothedStrokeRange = next;
+        hasSmoothedStrokeRange = true;
+        usingFallbackDepth = true;
+        range = smoothedStrokeRange;
+        return true;
     }
+
+    //private bool TryGetStrokeRange(float u, float vTex, Vector3 cameraDir, out float range)
+    //{
+    //    range = 0f;
+    //    float now = Time.unscaledTime;
+    //    float measured = 0f;
+    //    bool ok = false;
+
+    //    PassthroughFrameReceiver rx = remoteView.receiver;
+    //    float dPx, halfWidthPx;
+    //    if (rx != null && rx.TryGetDisparityPx(u, vTex, out dPx, out halfWidthPx))
+    //    {
+    //        float fxHalf = remoteView.focal.x * (halfWidthPx / remoteView.sensorRes.x);
+    //        float z = fxHalf * remoteView.cameraBaseline / dPx;
+    //        measured = z / Mathf.Max(0.2f, cameraDir.z);
+    //        ok = IsFinite(measured) && measured >= strokeMinRange && measured <= strokeMaxRange;
+    //    }
+
+    //    if (ok)
+    //    {
+    //        // Outlier check BEFORE touching the smoothed value
+    //        if (hasSmoothedStrokeRange &&
+    //            Mathf.Abs(measured - smoothedStrokeRange) > strokeDepthMaxJumpFraction * smoothedStrokeRange)
+    //        {
+    //            consecutiveDepthOutliers++;
+    //            if (consecutiveDepthOutliers < strokeDepthOutliersToAccept)
+    //            {
+    //                ok = false;                       // ignore it, hold the previous depth below
+    //            }
+    //            else
+    //            {
+    //                // Persistent change: it's real, restart the filter from here
+    //                rangeHistoryCount = 0;
+    //                hasSmoothedStrokeRange = false;
+    //                consecutiveDepthOutliers = 0;
+    //            }
+    //        }
+    //        else
+    //        {
+    //            consecutiveDepthOutliers = 0;
+    //        }
+    //    }
+
+    //    if (ok)
+    //    {
+    //        float filtered = FilterRange(measured);   // median of last 5
+    //        float target = hasSmoothedStrokeRange
+    //            ? Mathf.Lerp(smoothedStrokeRange, filtered, strokeDepthSmoothing)
+    //            : filtered;
+
+    //        // Limit how fast depth can change from one stroke point to the next
+    //        if (hasSmoothedStrokeRange)
+    //            target = smoothedStrokeRange + Mathf.Clamp(target - smoothedStrokeRange,
+    //                                                       -strokeDepthMaxStep, strokeDepthMaxStep);
+
+    //        smoothedStrokeRange = target;
+    //        hasSmoothedStrokeRange = true;
+    //        lastValidStrokeRangeTime = now;
+    //        range = smoothedStrokeRange;
+    //        return true;
+    //    }
+
+    //    if (hasSmoothedStrokeRange && now - lastValidStrokeRangeTime <= strokeDepthHoldSeconds)
+    //    {
+    //        range = smoothedStrokeRange;              // hold last good depth
+    //        return true;
+    //    }
+
+    //    return false;
+    //}
 
     //private bool TryProjectStrokePointOntoDepth(Vector3 sourcePoint, out Vector3 depthPoint)
     //{

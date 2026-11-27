@@ -635,6 +635,101 @@ public sealed class PassthroughFrameReceiver : MonoBehaviour
     /// (vTex already includes the flipVertical flip, row 0 = bottom). Main thread only.
     /// Matching is centred on the cyclopean point: left patch at cx + d/2, right patch at cx - d/2.
     /// </summary>
+    //public bool TryGetDisparityPx(float u, float vTex, out float disparityPx, out float halfWidthPx)
+    //{
+    //    disparityPx = 0f;
+    //    halfWidthPx = 0f;
+    //    if (!stereo) return false;
+
+    //    byte[] rgb; int w, h;
+    //    lock (decodeLock) { rgb = decodedRgb; w = decW; h = decH; }
+    //    if (rgb == null || w < 64 || h < 32) return false;
+
+    //    int hw = w / 2;
+    //    halfWidthPx = hw;
+    //    int R = Mathf.Max(2, matchPatchRadius);
+    //    int cx = Mathf.RoundToInt(Mathf.Clamp01(u) * (hw - 1));
+    //    int cy = Mathf.RoundToInt(Mathf.Clamp01(vTex) * (h - 1));
+    //    if (cy < R || cy >= h - R) return false;
+
+    //    int sign = invertDisparitySearch ? -1 : 1;
+    //    int minD = Mathf.Max(0, minDisparityPx);
+    //    int maxD = Mathf.Max(minD + 2, maxDisparityPx);
+    //    if (matchCosts == null || matchCosts.Length < maxD + 1) matchCosts = new float[maxD + 1];
+
+    //    // Patch contrast check on the left image around the cyclopean point
+    //    if (cx < R || cx >= hw - R) return false;
+    //    float sum = 0f, sum2 = 0f; int n = 0;
+    //    for (int dy = -R; dy <= R; dy += 2)
+    //        for (int dx = -R; dx <= R; dx += 2)
+    //        {
+    //            int i = ((cy + dy) * w + (cx + dx)) * 3;
+    //            float g = (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3f;
+    //            sum += g; sum2 += g * g; n++;
+    //        }
+    //    float mean = sum / n;
+    //    float contrast = Mathf.Sqrt(Mathf.Max(0f, sum2 / n - mean * mean));
+    //    if (contrast < matchMinPatchContrast) return false;
+
+    //    int bestD = -1;
+    //    float best = float.MaxValue;
+    //    for (int d = 0; d <= maxD; d++)
+    //    {
+    //        matchCosts[d] = float.MaxValue;
+    //        if (d < minD) continue;
+
+    //        int xl = cx + sign * (d / 2);
+    //        int xr = xl - sign * d;
+    //        if (xl < R || xl >= hw - R || xr < R || xr >= hw - R) continue;
+
+    //        float sad = 0f;
+    //        for (int dy = -R; dy <= R; dy += 2)
+    //        {
+    //            int rowBase = (cy + dy) * w;
+    //            for (int dx = -R; dx <= R; dx += 2)
+    //            {
+    //                int il = (rowBase + xl + dx) * 3;
+    //                int ir = (rowBase + hw + xr + dx) * 3;
+    //                sad += Mathf.Abs(rgb[il] - rgb[ir])
+    //                     + Mathf.Abs(rgb[il + 1] - rgb[ir + 1])
+    //                     + Mathf.Abs(rgb[il + 2] - rgb[ir + 2]);
+    //            }
+    //        }
+
+    //        matchCosts[d] = sad;
+    //        if (sad < best) { best = sad; bestD = d; }
+    //    }
+
+    //    if (bestD < 1) return false;
+    //    if (best / (n * 3f) > matchMaxAvgDiff) return false;
+
+    //    // Uniqueness: best must clearly beat the best candidate that is not a neighbour of it
+    //    float second = float.MaxValue;
+    //    for (int d = minD; d <= maxD; d++)
+    //    {
+    //        if (Mathf.Abs(d - bestD) <= 2) continue;
+    //        if (matchCosts[d] < second) second = matchCosts[d];
+    //    }
+    //    if (second < float.MaxValue && best > matchUniquenessRatio * second) return false;
+
+    //    // Sub-pixel refinement (parabola through the three costs around the minimum)
+    //    float refined = bestD;
+    //    if (bestD - 1 >= minD && bestD + 1 <= maxD &&
+    //        matchCosts[bestD - 1] < float.MaxValue && matchCosts[bestD + 1] < float.MaxValue)
+    //    {
+    //        float c0 = matchCosts[bestD - 1], c1 = matchCosts[bestD], c2 = matchCosts[bestD + 1];
+    //        float denom = c0 - 2f * c1 + c2;
+    //        if (denom > 1e-4f)
+    //        {
+    //            refined += Mathf.Clamp(0.5f * (c0 - c2) / denom, -0.5f, 0.5f);
+    //        }
+    //    }
+
+    //    if (refined < 1f) return false;
+    //    disparityPx = refined;
+    //    return true;
+    //}
+
     public bool TryGetDisparityPx(float u, float vTex, out float disparityPx, out float halfWidthPx)
     {
         disparityPx = 0f;
@@ -651,14 +746,14 @@ public sealed class PassthroughFrameReceiver : MonoBehaviour
         int cx = Mathf.RoundToInt(Mathf.Clamp01(u) * (hw - 1));
         int cy = Mathf.RoundToInt(Mathf.Clamp01(vTex) * (h - 1));
         if (cy < R || cy >= h - R) return false;
+        if (cx < R || cx >= hw - R) return false;
 
         int sign = invertDisparitySearch ? -1 : 1;
         int minD = Mathf.Max(0, minDisparityPx);
         int maxD = Mathf.Max(minD + 2, maxDisparityPx);
         if (matchCosts == null || matchCosts.Length < maxD + 1) matchCosts = new float[maxD + 1];
 
-        // Patch contrast check on the left image around the cyclopean point
-        if (cx < R || cx >= hw - R) return false;
+        // Patch contrast check (left image)
         float sum = 0f, sum2 = 0f; int n = 0;
         for (int dy = -R; dy <= R; dy += 2)
             for (int dx = -R; dx <= R; dx += 2)
@@ -671,15 +766,52 @@ public sealed class PassthroughFrameReceiver : MonoBehaviour
         float contrast = Mathf.Sqrt(Mathf.Max(0f, sum2 / n - mean * mean));
         if (contrast < matchMinPatchContrast) return false;
 
+        // Match once anchored on the left eye, once anchored on the right eye
+        float dL, dR, ratioL, ratioR;
+        bool okL = MatchAnchored(rgb, w, hw, cx, cy, R, true, minD, maxD, sign, n, out dL, out ratioL);
+        bool okR = MatchAnchored(rgb, w, hw, cx, cy, R, false, minD, maxD, sign, n, out dR, out ratioR);
+
+        if (!okL && !okR) return false;
+
+        if (okL && okR)
+        {
+            float tol = Mathf.Max(eyeAgreementPx, 0.1f * 0.5f * (dL + dR));
+            if (Mathf.Abs(dL - dR) <= tol)
+            {
+                disparityPx = 0.5f * (dL + dR);          // both agree
+            }
+            else
+            {
+                if (rejectOnEyeDisagreement) return false;
+                disparityPx = ratioL <= ratioR ? dL : dR; // pick the eye with the clearer match
+            }
+        }
+        else
+        {
+            disparityPx = okL ? dL : dR;                  // only one eye has usable data
+        }
+
+        return disparityPx >= 1f;
+    }
+
+    private bool MatchAnchored(byte[] rgb, int w, int hw, int cx, int cy, int R, bool anchorLeft,
+                               int minD, int maxD, int sign, int sampleCount,
+                               out float disparity, out float ratio)
+    {
+        disparity = 0f;
+        ratio = float.MaxValue;
+
         int bestD = -1;
         float best = float.MaxValue;
+
         for (int d = 0; d <= maxD; d++)
         {
             matchCosts[d] = float.MaxValue;
             if (d < minD) continue;
 
-            int xl = cx + sign * (d / 2);
-            int xr = xl - sign * d;
+            int xl, xr;
+            if (anchorLeft) { xl = cx; xr = cx - sign * d; }
+            else { xr = cx; xl = cx + sign * d; }
             if (xl < R || xl >= hw - R || xr < R || xr >= hw - R) continue;
 
             float sad = 0f;
@@ -701,18 +833,18 @@ public sealed class PassthroughFrameReceiver : MonoBehaviour
         }
 
         if (bestD < 1) return false;
-        if (best / (n * 3f) > matchMaxAvgDiff) return false;
+        if (best / (sampleCount * 3f) > matchMaxAvgDiff) return false;
 
-        // Uniqueness: best must clearly beat the best candidate that is not a neighbour of it
         float second = float.MaxValue;
         for (int d = minD; d <= maxD; d++)
         {
             if (Mathf.Abs(d - bestD) <= 2) continue;
             if (matchCosts[d] < second) second = matchCosts[d];
         }
-        if (second < float.MaxValue && best > matchUniquenessRatio * second) return false;
 
-        // Sub-pixel refinement (parabola through the three costs around the minimum)
+        ratio = (second < float.MaxValue && second > 1e-3f) ? best / second : 0.5f;
+        if (ratio > matchUniquenessRatio) return false;
+
         float refined = bestD;
         if (bestD - 1 >= minD && bestD + 1 <= maxD &&
             matchCosts[bestD - 1] < float.MaxValue && matchCosts[bestD + 1] < float.MaxValue)
@@ -720,13 +852,11 @@ public sealed class PassthroughFrameReceiver : MonoBehaviour
             float c0 = matchCosts[bestD - 1], c1 = matchCosts[bestD], c2 = matchCosts[bestD + 1];
             float denom = c0 - 2f * c1 + c2;
             if (denom > 1e-4f)
-            {
                 refined += Mathf.Clamp(0.5f * (c0 - c2) / denom, -0.5f, 0.5f);
-            }
         }
 
         if (refined < 1f) return false;
-        disparityPx = refined;
+        disparity = refined;
         return true;
     }
 

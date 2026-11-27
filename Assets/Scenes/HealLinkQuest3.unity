@@ -2531,6 +2531,8 @@ MonoBehaviour:
   matchMaxAvgDiff: 30
   matchMinPatchContrast: 6
   invertDisparitySearch: 0
+  eyeAgreementPx: 1
+  rejectOnEyeDisagreement: 0
 --- !u!4 &1353534665
 Transform:
   m_ObjectHideFlags: 0
@@ -4135,6 +4137,16 @@ MonoBehaviour:
   strokeMaxRange: 8
   strokeDepthSmoothing: 0.3
   strokeDepthHoldSeconds: 0.3
+  strokeDepthMaxJumpFraction: 0.2
+  strokeDepthOutliersToAccept: 3
+  strokeDepthMaxStep: 0.03
+  useDepthFallback: 1
+  probeNeighborhoodForDepth: 1
+  probeRadiusUV: 0.08
+  probeIntervalSeconds: 0.25
+  probeCacheSeconds: 1
+  fallbackMemorySeconds: 30
+  defaultStrokeRange: 1.5
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0
