@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
@@ -173,6 +173,31 @@ public sealed class QuestHandDataSender : MonoBehaviour
     public bool logConnectionChanges = true;
     public bool logPackets = false;
     public bool warnAboutLinkLocalTarget = true;
+
+    [Header("Stereo depth for strokes")]
+    [Tooltip("Closest metric range (m, in the trainee's camera) accepted for a stroke point.")]
+    public float strokeMinRange = 0.3f;
+    [Tooltip("Farthest metric range (m, in the trainee's camera) accepted for a stroke point.")]
+    public float strokeMaxRange = 8f;
+    [Range(0.05f, 1f)]
+    [Tooltip("Low-pass factor for the measured depth. Lower = smoother but slower.")]
+    public float strokeDepthSmoothing = 0.3f;
+    [Tooltip("If matching fails, keep using the last good depth for this long, then skip the point.")]
+    public float strokeDepthHoldSeconds = 0.3f;
+
+    private float lastRangeMetric;
+    private PoseData lastSentPose;
+    private PoseData queuedPoint;
+    private Vector3 queuedRayDirection;
+    private float queuedRange;
+    private bool hasSmoothedStrokeRange;
+    private float smoothedStrokeRange;
+    private float lastValidStrokeRangeTime;
+
+    //[Header("Stereo preview (fixed distance)")]
+    //public bool stereoFixedDistancePreview = true;
+    //[Tooltip("Distance (m) at which the preview line appears to the mentor. Set to where your trainee usually works.")]
+    //public float stereoPreviewDistance = 1.5f;
 
 
     private readonly HandFramePacket packet = new HandFramePacket();
@@ -592,25 +617,72 @@ public sealed class QuestHandDataSender : MonoBehaviour
         frameBuffer.Add(frame);
     }
 
+    //private float GetPreviewWidth()
+    //{
+    //    if (!scalePreviewWidthWithDistance || currentQuestStrokePoints.Count == 0)
+    //        return strokeLineWidth;
+
+    //    Transform cam = referenceCamera;
+    //    if (cam == null && Camera.main != null) cam = Camera.main.transform;
+    //    if (cam == null) return strokeLineWidth;
+
+    //    Vector3 last = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
+    //    float d = Vector3.Distance(cam.position, last);
+    //    return strokeLineWidth * Mathf.Max(1f, d / Mathf.Max(0.1f, previewReferenceDistance));
+    //}
+
     private float GetPreviewWidth()
     {
-        if (!scalePreviewWidthWithDistance || currentQuestStrokePoints.Count == 0)
+        if (!scalePreviewWidthWithDistance || !projectStrokeOntoRemoteView || remoteView == null)
             return strokeLineWidth;
 
-        Transform cam = referenceCamera;
-        if (cam == null && Camera.main != null) cam = Camera.main.transform;
-        if (cam == null) return strokeLineWidth;
-
-        Vector3 last = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
-        float d = Vector3.Distance(cam.position, last);
-        return strokeLineWidth * Mathf.Max(1f, d / Mathf.Max(0.1f, previewReferenceDistance));
+        // Same angular thickness as the stroke has for the trainee
+        return strokeLineWidth * Mathf.Max(0.01f, remoteView.PerceivedScale);
     }
+
+    //private void UpdateLeftPinchStroke()
+    //{
+    //    if (!enableLeftPinchStroke || !IsLeftPinchActive())
+    //    {
+    //        hasCurrentPinchDepthPoint = false;
+    //        EndActiveLeftPinchStroke();
+    //        return;
+    //    }
+
+    //    Vector3 pinchPoint;
+    //    currentStrokePointSkippedForDepth = false;
+    //    if (!TryGetCurrentStrokeWorldPoint(out pinchPoint))
+    //    {
+    //        hasCurrentPinchDepthPoint = false;
+    //        if (!currentStrokePointSkippedForDepth)
+    //        {
+    //            WarnAboutMissingStrokePoint();
+    //        }
+    //        return;
+    //    }
+
+    //    hasCurrentPinchDepthPoint = true;
+    //    currentPinchDepthPoint = pinchPoint;
+
+    //    if (!leftPinchWasActive)
+    //    {
+    //        BeginLeftPinchStroke(pinchPoint);
+    //    }
+    //    else
+    //    {
+    //        AppendLeftPinchStrokePoint(pinchPoint);
+    //    }
+
+    //    leftPinchWasActive = true;
+    //}
 
     private void UpdateLeftPinchStroke()
     {
         if (!enableLeftPinchStroke || !IsLeftPinchActive())
         {
             hasCurrentPinchDepthPoint = false;
+            hasSmoothedStrokeRange = false;
+            rangeHistoryCount = 0;
             EndActiveLeftPinchStroke();
             return;
         }
@@ -737,11 +809,27 @@ public sealed class QuestHandDataSender : MonoBehaviour
     //    return IsFinite(worldPoint);
     //}
 
+    //private bool TryResolveStrokePoint(Vector3 sourcePoint, out Vector3 worldPoint)
+    //{
+    //    if (projectStrokeOntoRemoteView)
+    //    {
+    //        if (TryProjectOntoRemoteView(sourcePoint, out worldPoint, out lastRayDirection))
+    //            return true;
+
+    //        currentStrokePointSkippedForDepth = true;   // suppresses the "missing point" warning
+    //        worldPoint = Vector3.zero;
+    //        return false;
+    //    }
+
+    //    worldPoint = sourcePoint;
+    //    return IsFinite(worldPoint);
+    //}
+
     private bool TryResolveStrokePoint(Vector3 sourcePoint, out Vector3 worldPoint)
     {
         if (projectStrokeOntoRemoteView)
         {
-            if (TryProjectOntoRemoteView(sourcePoint, out worldPoint, out lastRayDirection))
+            if (TryProjectOntoRemoteView(sourcePoint, out worldPoint))
                 return true;
 
             currentStrokePointSkippedForDepth = true;   // suppresses the "missing point" warning
@@ -750,13 +838,70 @@ public sealed class QuestHandDataSender : MonoBehaviour
         }
 
         worldPoint = sourcePoint;
-        return IsFinite(worldPoint);
+        if (!IsFinite(worldPoint)) return false;
+        lastRangeMetric = 0f;
+        lastSentPose = PoseData.FromPosition(
+            sourcePoint,
+            sendCameraRelativePoses ? referenceCamera : null,
+            positionScale,
+            Vector3.zero);
+        return true;
     }
 
-    private bool TryProjectOntoRemoteView(Vector3 sourcePoint, out Vector3 billboardPoint, out Vector3 cameraDir)
+    //private bool TryProjectOntoRemoteView(Vector3 sourcePoint, out Vector3 billboardPoint, out Vector3 cameraDir)
+    //{
+    //    billboardPoint = Vector3.zero;
+    //    cameraDir = Vector3.forward;
+
+    //    if (!remoteView.receiver.TryGetDisparityPx(u, v, out float dPx)) return false;
+    //    float fxPx = fx * (halfWidthPx / sentRes.x);        // focal in pixels of one half
+    //    float Z = fxPx * cameraBaseline / dPx;              // cameraBaseline ≈ 0.063 (same as _Ipd)
+    //    float range = Z / cameraDir.z;                      // distance along the ray
+    //    billboardPoint = referenceCamera.position + dir * Mathf.Clamp(range, 0.3f, 8f);
+
+    //    if (remoteView == null) remoteView = FindObjectOfType<RemoteView>();
+    //    if (remoteView == null) return false;
+
+    //    if (referenceCamera == null && autoFindReferenceCamera) FindReferenceCamera();
+    //    if (referenceCamera == null) return false;
+
+    //    Transform quad = remoteView.transform;
+    //    Vector3 origin = referenceCamera.position;
+    //    Vector3 dir = sourcePoint - origin;
+    //    if (dir.sqrMagnitude < 1e-6f) return false;
+    //    dir.Normalize();
+
+    //    // Hand ray (head -> pinch point) vs billboard plane
+    //    Plane plane = new Plane(quad.forward, quad.position);
+    //    Ray ray = new Ray(origin, dir);
+    //    if (!plane.Raycast(ray, out float enter) || enter <= 0f) return false;
+    //    //billboardPoint = ray.GetPoint(enter);
+
+    //    // Unity Quad spans -0.5..0.5 in local x/y
+    //    Vector3 local = quad.InverseTransformPoint(billboardPoint);
+    //    float u = local.x + 0.5f;
+    //    float v = local.y + 0.5f;
+    //    if (rejectOutsideRemoteView && (u < 0f || u > 1f || v < 0f || v > 1f)) return false;
+    //    u = Mathf.Clamp01(u);
+    //    v = Mathf.Clamp01(v);
+    //    if (remoteViewFlipVertical) v = 1f - v;
+
+    //    // uv -> ray in the trainee's passthrough camera frame (pinhole model)
+    //    Vector2 sentRes = remoteView.sentRes;
+    //    Vector2 sensorRes = remoteView.sensorRes;
+    //    float fx = remoteView.focal.x * (sentRes.x / sensorRes.x);
+    //    float fy = remoteView.focal.y * (sentRes.y / sensorRes.y);
+    //    cameraDir = new Vector3(
+    //        (u - 0.5f) * sentRes.x / fx,
+    //        (v - 0.5f) * sentRes.y / fy,
+    //        1f).normalized;
+
+    //    return IsFinite(billboardPoint) && IsFinite(cameraDir);
+    //}
+
+    private bool TryProjectOntoRemoteView(Vector3 sourcePoint, out Vector3 perceivedPoint)
     {
-        billboardPoint = Vector3.zero;
-        cameraDir = Vector3.forward;
+        perceivedPoint = Vector3.zero;
 
         if (remoteView == null) remoteView = FindObjectOfType<RemoteView>();
         if (remoteView == null) return false;
@@ -770,11 +915,12 @@ public sealed class QuestHandDataSender : MonoBehaviour
         if (dir.sqrMagnitude < 1e-6f) return false;
         dir.Normalize();
 
-        // Hand ray (head -> pinch point) vs billboard plane
+        // Hand ray (centre eye -> pinch point) vs the billboard plane
         Plane plane = new Plane(quad.forward, quad.position);
         Ray ray = new Ray(origin, dir);
         if (!plane.Raycast(ray, out float enter) || enter <= 0f) return false;
-        billboardPoint = ray.GetPoint(enter);
+        Vector3 billboardPoint = ray.GetPoint(enter);
+        if (!IsFinite(billboardPoint)) return false;
 
         // Unity Quad spans -0.5..0.5 in local x/y
         Vector3 local = quad.InverseTransformPoint(billboardPoint);
@@ -783,19 +929,100 @@ public sealed class QuestHandDataSender : MonoBehaviour
         if (rejectOutsideRemoteView && (u < 0f || u > 1f || v < 0f || v > 1f)) return false;
         u = Mathf.Clamp01(u);
         v = Mathf.Clamp01(v);
-        if (remoteViewFlipVertical) v = 1f - v;
+        if (remoteViewFlipVertical) v = 1f - v;      // v is now the TEXTURE v
 
-        // uv -> ray in the trainee's passthrough camera frame (pinhole model)
+        // uv -> ray in the trainee's camera frame (pinhole model)
         Vector2 sentRes = remoteView.sentRes;
         Vector2 sensorRes = remoteView.sensorRes;
         float fx = remoteView.focal.x * (sentRes.x / sensorRes.x);
         float fy = remoteView.focal.y * (sentRes.y / sensorRes.y);
-        cameraDir = new Vector3(
+        Vector3 cameraDir = new Vector3(
             (u - 0.5f) * sentRes.x / fx,
             (v - 0.5f) * sentRes.y / fy,
             1f).normalized;
+        if (!IsFinite(cameraDir)) return false;
 
-        return IsFinite(billboardPoint) && IsFinite(cameraDir);
+        // Depth of the image content under this point
+        float range;
+        if (!TryGetStrokeRange(u, v, cameraDir, out range)) return false;
+
+        lastRayDirection = cameraDir;
+        lastRangeMetric = range;
+        lastSentPose = new PoseData
+        {
+            isValid = true,
+            position = cameraDir * range * positionScale,
+            rotation = Quaternion.identity
+        };
+
+        // Place the local preview where a real object with the same disparity would be
+        perceivedPoint = origin + dir * (range * remoteView.PerceivedScale);
+        return IsFinite(perceivedPoint);
+    }
+
+    private readonly float[] rangeHistory = new float[5];
+    private int rangeHistoryCount;
+
+    private float FilterRange(float measured)
+    {
+        // shift in the new value
+        for (int i = Mathf.Min(rangeHistoryCount, 4); i > 0; i--)
+            rangeHistory[i] = rangeHistory[i - 1];
+        rangeHistory[0] = measured;
+        rangeHistoryCount = Mathf.Min(rangeHistoryCount + 1, 5);
+
+        // median of the stored values
+        float[] tmp = new float[rangeHistoryCount];
+        System.Array.Copy(rangeHistory, tmp, rangeHistoryCount);
+        System.Array.Sort(tmp);
+        return tmp[rangeHistoryCount / 2];
+    }
+
+    private bool TryGetStrokeRange(float u, float vTex, Vector3 cameraDir, out float range)
+    {
+        range = 0f;
+        float now = Time.unscaledTime;
+        bool ok = false;
+        float measured = 0f;
+
+        PassthroughFrameReceiver rx = remoteView.receiver;
+        float dPx, halfWidthPx;
+        if (rx != null && rx.TryGetDisparityPx(u, vTex, out dPx, out halfWidthPx))
+        {
+            // focal length expressed in pixels of ONE eye image
+            float fxHalf = remoteView.focal.x * (halfWidthPx / remoteView.sensorRes.x);
+            float z = fxHalf * remoteView.cameraBaseline / dPx;          // depth along the optical axis
+            measured = z / Mathf.Max(0.2f, cameraDir.z);                 // range along the ray
+            ok = IsFinite(measured) && measured >= strokeMinRange && measured <= strokeMaxRange;
+        }
+
+        if (ok)
+        {
+            smoothedStrokeRange = hasSmoothedStrokeRange
+                ? Mathf.Lerp(smoothedStrokeRange, measured, strokeDepthSmoothing)
+                : measured;
+            hasSmoothedStrokeRange = true;
+            lastValidStrokeRangeTime = now;
+            //range = smoothedStrokeRange;
+            //return true;
+
+            float filtered = FilterRange(measured);
+            if (hasSmoothedStrokeRange && Mathf.Abs(filtered - smoothedStrokeRange) > 0.25f * smoothedStrokeRange)
+            {
+                // sudden jump (likely an edge): hold the previous depth instead
+                range = smoothedStrokeRange;
+                return true;
+            }
+            measured = filtered;
+        }
+
+        if (hasSmoothedStrokeRange && now - lastValidStrokeRangeTime <= strokeDepthHoldSeconds)
+        {
+            range = smoothedStrokeRange;
+            return true;
+        }
+
+        return false;   // no depth: skip this point instead of drawing it at the wrong place
     }
 
     //private bool TryProjectStrokePointOntoDepth(Vector3 sourcePoint, out Vector3 depthPoint)
@@ -923,6 +1150,11 @@ public sealed class QuestHandDataSender : MonoBehaviour
     //    return true;
     //}
 
+    private Vector3 ToPreviewSpace(Vector3 worldPoint)
+    {
+        return referenceCamera != null ? referenceCamera.InverseTransformPoint(worldPoint) : worldPoint;
+    }
+
     private void WarnAboutMissingLeftPinchSource()
     {
         if (warnedAboutMissingLeftPinchSource)
@@ -956,19 +1188,55 @@ public sealed class QuestHandDataSender : MonoBehaviour
         Debug.LogWarning("QuestHandDataSender could not project the pinch stroke onto depth. Assign a DepthDistance component or keep autoFindDepthProjectionSource enabled.");
     }
 
+    //private void BeginLeftPinchStroke(Vector3 worldPoint)
+    //{
+    //    activeStrokeId = "quest-left-pinch-" + nextStrokeId;
+    //    nextStrokeId++;
+    //    currentQuestStrokePoints.Clear();
+    //    currentQuestStrokePoints.Add(worldPoint);
+    //    QueueStrokeEvent("begin", worldPoint);
+
+    //    if (showQuestStrokePreview)
+    //    {
+    //        CreateQuestStrokePreview(worldPoint);
+    //    }
+    //}
+
     private void BeginLeftPinchStroke(Vector3 worldPoint)
     {
         activeStrokeId = "quest-left-pinch-" + nextStrokeId;
         nextStrokeId++;
         currentQuestStrokePoints.Clear();
-        currentQuestStrokePoints.Add(worldPoint);
-        QueueStrokeEvent("begin", worldPoint);
+        currentQuestStrokePoints.Add(ToPreviewSpace(worldPoint));
+        QueueStrokeEvent("begin");
 
         if (showQuestStrokePreview)
         {
-            CreateQuestStrokePreview(worldPoint);
+            CreateQuestStrokePreview();
         }
     }
+
+    //private void AppendLeftPinchStrokePoint(Vector3 worldPoint)
+    //{
+    //    if (string.IsNullOrEmpty(activeStrokeId))
+    //    {
+    //        BeginLeftPinchStroke(worldPoint);
+    //        return;
+    //    }
+
+    //    if (currentQuestStrokePoints.Count > 0)
+    //    {
+    //        Vector3 previousPoint = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
+    //        if (Vector3.Distance(previousPoint, worldPoint) < strokePointSpacing)
+    //        {
+    //            return;
+    //        }
+    //    }
+
+    //    currentQuestStrokePoints.Add(worldPoint);
+    //    QueueStrokeEvent("point", worldPoint);
+    //    UpdateQuestStrokePreview();
+    //}
 
     private void AppendLeftPinchStrokePoint(Vector3 worldPoint)
     {
@@ -978,19 +1246,44 @@ public sealed class QuestHandDataSender : MonoBehaviour
             return;
         }
 
+        Vector3 previewPoint = ToPreviewSpace(worldPoint);
         if (currentQuestStrokePoints.Count > 0)
         {
             Vector3 previousPoint = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
-            if (Vector3.Distance(previousPoint, worldPoint) < strokePointSpacing)
+            if (Vector3.Distance(previousPoint, previewPoint) < strokePointSpacing)
             {
                 return;
             }
         }
 
-        currentQuestStrokePoints.Add(worldPoint);
-        QueueStrokeEvent("point", worldPoint);
+        currentQuestStrokePoints.Add(previewPoint);
+        QueueStrokeEvent("point");
         UpdateQuestStrokePreview();
     }
+
+    //private void EndActiveLeftPinchStroke()
+    //{
+    //    if (!leftPinchWasActive && string.IsNullOrEmpty(activeStrokeId))
+    //    {
+    //        return;
+    //    }
+
+    //    if (!string.IsNullOrEmpty(activeStrokeId) && currentQuestStrokePoints.Count > 0)
+    //    {
+    //        Vector3 lastPoint = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
+    //        QueueStrokeEvent("end", lastPoint);
+    //    }
+
+    //    FinishActiveStrokePreview();
+    //    leftPinchWasActive = false;
+    //    hasCurrentPinchDepthPoint = false;
+    //    hasLastDepthProjectedStrokePoint = false;
+    //    lastDepthProjectedStrokePoint = Vector3.zero;
+    //    hasLastDepthProjectedForwardDistance = false;
+    //    lastDepthProjectedForwardDistance = 0f;
+    //    activeStrokeId = null;
+    //    currentQuestStrokePoints.Clear();
+    //}
 
     private void EndActiveLeftPinchStroke()
     {
@@ -1001,8 +1294,7 @@ public sealed class QuestHandDataSender : MonoBehaviour
 
         if (!string.IsNullOrEmpty(activeStrokeId) && currentQuestStrokePoints.Count > 0)
         {
-            Vector3 lastPoint = currentQuestStrokePoints[currentQuestStrokePoints.Count - 1];
-            QueueStrokeEvent("end", lastPoint);
+            QueueStrokeEvent("end");
         }
 
         FinishActiveStrokePreview();
@@ -1016,26 +1308,54 @@ public sealed class QuestHandDataSender : MonoBehaviour
         currentQuestStrokePoints.Clear();
     }
 
-    private void QueueStrokeEvent(string action, Vector3 worldPoint)
+    //private void QueueStrokeEvent(string action, Vector3 worldPoint)
+    //{
+    //    if (string.IsNullOrEmpty(activeStrokeId))
+    //    {
+    //        return;
+    //    }
+
+    //    StrokeEvent strokeEvent = new StrokeEvent();
+    //    strokeEvent.id = activeStrokeId;
+    //    strokeEvent.action = action;
+    //    strokeEvent.point = PoseData.FromPosition(
+    //        worldPoint,
+    //        sendCameraRelativePoses ? referenceCamera : null,
+    //        positionScale,
+    //        Vector3.zero);
+    //    strokeEvent.width = strokeLineWidth;
+    //    strokeEvent.color = strokeColor;
+    //    strokeEvent.timestamp = Time.unscaledTime;
+    //    strokeEvent.hasRay = projectStrokeOntoRemoteView;
+    //    strokeEvent.rayDirection = lastRayDirection;
+    //    strokeEventQueue.Add(strokeEvent);
+    //}
+
+    private void QueueStrokeEvent(string action)
     {
         if (string.IsNullOrEmpty(activeStrokeId))
         {
             return;
         }
 
+        // "end" repeats the last point that was actually sent
+        if (action != "end")
+        {
+            queuedPoint = lastSentPose;
+            queuedRayDirection = lastRayDirection;
+            queuedRange = lastRangeMetric;
+        }
+
         StrokeEvent strokeEvent = new StrokeEvent();
         strokeEvent.id = activeStrokeId;
         strokeEvent.action = action;
-        strokeEvent.point = PoseData.FromPosition(
-            worldPoint,
-            sendCameraRelativePoses ? referenceCamera : null,
-            positionScale,
-            Vector3.zero);
+        strokeEvent.point = queuedPoint;
         strokeEvent.width = strokeLineWidth;
         strokeEvent.color = strokeColor;
         strokeEvent.timestamp = Time.unscaledTime;
         strokeEvent.hasRay = projectStrokeOntoRemoteView;
-        strokeEvent.rayDirection = lastRayDirection;
+        strokeEvent.rayDirection = queuedRayDirection;
+        strokeEvent.depth = queuedRange;
         strokeEventQueue.Add(strokeEvent);
     }
 
@@ -1481,13 +1801,44 @@ public sealed class QuestHandDataSender : MonoBehaviour
                (boneName.Contains("tip") || boneName.Contains("end"));
     }
 
-    private void CreateQuestStrokePreview(Vector3 firstPoint)
+    //private void CreateQuestStrokePreview(Vector3 firstPoint)
+    //{
+    //    FinishActiveStrokePreview();
+
+    //    GameObject strokeObject = new GameObject("Quest_LeftPinchStrokePreview");
+    //    activeQuestStrokeLine = strokeObject.AddComponent<LineRenderer>();
+    //    activeQuestStrokeLine.useWorldSpace = true;
+    //    activeQuestStrokeLine.alignment = LineAlignment.View;
+    //    activeQuestStrokeLine.textureMode = LineTextureMode.Stretch;
+    //    activeQuestStrokeLine.numCapVertices = 4;
+    //    activeQuestStrokeLine.numCornerVertices = 4;
+    //    activeQuestStrokeLine.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+    //    activeQuestStrokeLine.receiveShadows = false;
+    //    activeQuestStrokeLine.startWidth = strokeLineWidth;
+    //    activeQuestStrokeLine.endWidth = strokeLineWidth;
+    //    activeQuestStrokeLine.startColor = strokeColor;
+    //    activeQuestStrokeLine.endColor = strokeColor;
+    //    Material strokeMaterial = GetQuestStrokeMaterial();
+    //    if (strokeMaterial != null)
+    //    {
+    //        activeQuestStrokeLine.material = strokeMaterial;
+    //    }
+
+    //    UpdateQuestStrokePreview();
+    //}
+
+    private void CreateQuestStrokePreview()
     {
         FinishActiveStrokePreview();
 
         GameObject strokeObject = new GameObject("Quest_LeftPinchStrokePreview");
+        if (referenceCamera != null)
+        {
+            strokeObject.transform.SetParent(referenceCamera, false);   // head-locked, like the video
+        }
+
         activeQuestStrokeLine = strokeObject.AddComponent<LineRenderer>();
-        activeQuestStrokeLine.useWorldSpace = true;
+        activeQuestStrokeLine.useWorldSpace = referenceCamera == null;
         activeQuestStrokeLine.alignment = LineAlignment.View;
         activeQuestStrokeLine.textureMode = LineTextureMode.Stretch;
         activeQuestStrokeLine.numCapVertices = 4;
@@ -1507,6 +1858,38 @@ public sealed class QuestHandDataSender : MonoBehaviour
         UpdateQuestStrokePreview();
     }
 
+    //private void UpdateQuestStrokePreview()
+    //{
+    //    if (!showQuestStrokePreview || activeQuestStrokeLine == null)
+    //    {
+    //        return;
+    //    }
+
+    //    //activeQuestStrokeLine.startWidth = strokeLineWidth;
+    //    //activeQuestStrokeLine.endWidth = strokeLineWidth;
+    //    float previewWidth = GetPreviewWidth();
+    //    activeQuestStrokeLine.startWidth = previewWidth;
+    //    activeQuestStrokeLine.endWidth = previewWidth;
+    //    activeQuestStrokeLine.startColor = strokeColor;
+    //    activeQuestStrokeLine.endColor = strokeColor;
+
+    //    if (currentQuestStrokePoints.Count == 1)
+    //    {
+    //        Vector3 firstPoint = GetQuestStrokePreviewPoint(currentQuestStrokePoints[0]);
+    //        activeQuestStrokeLine.positionCount = 2;
+    //        activeQuestStrokeLine.SetPosition(0, firstPoint);
+    //        //activeQuestStrokeLine.SetPosition(1, firstPoint + GetPreviewFallbackDirection() * previewMinimumVisibleLength);
+    //        activeQuestStrokeLine.SetPosition(1, firstPoint + GetPreviewFallbackDirection() * previewMinimumVisibleLength * (previewWidth / strokeLineWidth));
+    //        return;
+    //    }
+
+    //    activeQuestStrokeLine.positionCount = currentQuestStrokePoints.Count;
+    //    for (int i = 0; i < currentQuestStrokePoints.Count; i++)
+    //    {
+    //        activeQuestStrokeLine.SetPosition(i, GetQuestStrokePreviewPoint(currentQuestStrokePoints[i]));
+    //    }
+    //}
+
     private void UpdateQuestStrokePreview()
     {
         if (!showQuestStrokePreview || activeQuestStrokeLine == null)
@@ -1514,8 +1897,6 @@ public sealed class QuestHandDataSender : MonoBehaviour
             return;
         }
 
-        //activeQuestStrokeLine.startWidth = strokeLineWidth;
-        //activeQuestStrokeLine.endWidth = strokeLineWidth;
         float previewWidth = GetPreviewWidth();
         activeQuestStrokeLine.startWidth = previewWidth;
         activeQuestStrokeLine.endWidth = previewWidth;
@@ -1524,23 +1905,34 @@ public sealed class QuestHandDataSender : MonoBehaviour
 
         if (currentQuestStrokePoints.Count == 1)
         {
-            Vector3 firstPoint = GetQuestStrokePreviewPoint(currentQuestStrokePoints[0]);
+            Vector3 firstPoint = currentQuestStrokePoints[0];
             activeQuestStrokeLine.positionCount = 2;
             activeQuestStrokeLine.SetPosition(0, firstPoint);
-            //activeQuestStrokeLine.SetPosition(1, firstPoint + GetPreviewFallbackDirection() * previewMinimumVisibleLength);
-            activeQuestStrokeLine.SetPosition(1, firstPoint + GetPreviewFallbackDirection() * previewMinimumVisibleLength * (previewWidth / strokeLineWidth));
+            activeQuestStrokeLine.SetPosition(1,
+                firstPoint + GetPreviewFallbackDirection() * previewMinimumVisibleLength * (previewWidth / strokeLineWidth));
             return;
         }
 
         activeQuestStrokeLine.positionCount = currentQuestStrokePoints.Count;
         for (int i = 0; i < currentQuestStrokePoints.Count; i++)
         {
-            activeQuestStrokeLine.SetPosition(i, GetQuestStrokePreviewPoint(currentQuestStrokePoints[i]));
+            activeQuestStrokeLine.SetPosition(i, currentQuestStrokePoints[i]);
         }
     }
 
     private Vector3 GetQuestStrokePreviewPoint(Vector3 worldPoint)
     {
+        //if (stereoFixedDistancePreview)
+        //{
+        //    Transform cam = referenceCamera != null ? referenceCamera
+        //                  : (Camera.main != null ? Camera.main.transform : null);
+        //    if (cam == null) return worldPoint;
+
+        //    Vector3 dir = worldPoint - cam.position;
+        //    if (dir.sqrMagnitude < 1e-8f) return worldPoint;
+        //    return cam.position + dir.normalized * stereoPreviewDistance;
+        //}
+
         if (!keepQuestStrokePreviewVisible)
         {
             return worldPoint;
@@ -1569,20 +1961,31 @@ public sealed class QuestHandDataSender : MonoBehaviour
         return cameraTransform.position + cameraToPoint / distance * previewDistance;
     }
 
+    //private Vector3 GetPreviewFallbackDirection()
+    //{
+    //    if (referenceCamera != null)
+    //    {
+    //        return referenceCamera.right.normalized;
+    //    }
+
+    //    Camera mainCamera = Camera.main;
+    //    if (mainCamera != null)
+    //    {
+    //        return mainCamera.transform.right.normalized;
+    //    }
+
+    //    return Vector3.right;
+    //}
+
     private Vector3 GetPreviewFallbackDirection()
     {
         if (referenceCamera != null)
         {
-            return referenceCamera.right.normalized;
+            return Vector3.right;   // preview is parented to the camera, so local right
         }
 
         Camera mainCamera = Camera.main;
-        if (mainCamera != null)
-        {
-            return mainCamera.transform.right.normalized;
-        }
-
-        return Vector3.right;
+        return mainCamera != null ? mainCamera.transform.right.normalized : Vector3.right;
     }
 
     private Material GetQuestStrokeMaterial()
@@ -2829,17 +3232,30 @@ public sealed class QuestHandDataSender : MonoBehaviour
         public PoseData pose;
     }
 
+    //[Serializable]
+    //private sealed class StrokeEvent
+    //{
+    //    public string id;
+    //    public string action;
+    //    public PoseData point;
+    //    public float width;
+    //    public Color color;
+    //    public float timestamp;
+    //    public bool hasRay;
+    //    public Vector3 rayDirection;
+    //}
     [Serializable]
     private sealed class StrokeEvent
     {
         public string id;
         public string action;
-        public PoseData point;
+        public PoseData point;      // metric 3D point in the trainee camera frame: cameraRay * depth
         public float width;
         public Color color;
         public float timestamp;
         public bool hasRay;
         public Vector3 rayDirection;
+        public float depth;         // metric range along rayDirection (metres), 0 if unknown
     }
 
     [Serializable]

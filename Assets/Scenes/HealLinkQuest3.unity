@@ -2524,6 +2524,13 @@ MonoBehaviour:
   logStatus: 1
   stereo: 1
   stereoMaterial: {fileID: 2100000, guid: 99a3831290fa28d46b1c81c7ca679f43, type: 2}
+  matchPatchRadius: 8
+  minDisparityPx: 2
+  maxDisparityPx: 200
+  matchUniquenessRatio: 0.85
+  matchMaxAvgDiff: 30
+  matchMinPatchContrast: 6
+  invertDisparitySearch: 0
 --- !u!4 &1353534665
 Transform:
   m_ObjectHideFlags: 0
@@ -2946,9 +2953,12 @@ MonoBehaviour:
   sensorRes: {x: 1728, y: 1728}
   focal: {x: 1173.17, y: 1173.17}
   sentRes: {x: 1280, y: 1280}
-  worldLocked: 0
   fillScale: 1
-  pitchDownDegrees: 3
+  pitchDownDegrees: 0
+  cameraBaseline: 0.063
+  leftEye: {fileID: 819029094}
+  rightEye: {fileID: 517371922}
+  defaultUserIpd: 0.063
 --- !u!1 &1559195191
 GameObject:
   m_ObjectHideFlags: 0
@@ -4121,6 +4131,10 @@ MonoBehaviour:
   logConnectionChanges: 1
   logPackets: 1
   warnAboutLinkLocalTarget: 1
+  strokeMinRange: 0.3
+  strokeMaxRange: 8
+  strokeDepthSmoothing: 0.3
+  strokeDepthHoldSeconds: 0.3
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

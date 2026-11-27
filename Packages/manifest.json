@@ -1,8 +1,9 @@
 {
   "dependencies": {
-    "com.microsoft.mixedreality.webrtc": "file:com.microsoft.mixedreality.webrtc",
+    "com.github-glitchenzo.nugetforunity": "https://github.com/GlitchEnzo/NuGetForUnity.git?path=/src/NuGetForUnity",
     "com.meta.xr.sdk.all": "201.0.0",
     "com.meta.xr.sdk.core": "201.0.0",
+    "com.microsoft.mixedreality.webrtc": "file:com.microsoft.mixedreality.webrtc",
     "com.unity.ai.navigation": "2.0.12",
     "com.unity.collab-proxy": "2.12.4",
     "com.unity.ide.rider": "3.0.39",
