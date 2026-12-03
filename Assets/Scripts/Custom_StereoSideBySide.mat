@@ -29,7 +29,10 @@ Material:
         m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
+    - _Debug: 0
     - _FlipY: 0
+    - _Ipd: 0.063
+    - _NoShift: 0
     m_Colors: []
   m_BuildTextureStacks: []
   m_AllowLocking: 1

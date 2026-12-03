@@ -5,6 +5,7 @@ using UnityEngine;
 public static class FileLogger
 {
     private static StreamWriter writer;
+    private static readonly object logLock = new object();
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
     private static void Init()
@@ -15,11 +16,12 @@ public static class FileLogger
             writer = new StreamWriter(path, false) { AutoFlush = true };
             writer.WriteLine("=== Log started " + DateTime.Now + " ===");
             writer.WriteLine("Path: " + path);
-            Application.logMessageReceived += OnLog;
+
+            Application.logMessageReceivedThreaded += OnLog;
             Application.quitting += () =>
             {
-                Application.logMessageReceived -= OnLog;
-                writer?.Dispose();
+                Application.logMessageReceivedThreaded -= OnLog;
+                lock (logLock) { writer?.Dispose(); writer = null; }
             };
         }
         catch (Exception e)
@@ -33,9 +35,13 @@ public static class FileLogger
         if (writer == null) return;
         try
         {
-            writer.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [" + type + "] " + message);
-            if (type == LogType.Error || type == LogType.Exception)
-                writer.WriteLine(stackTrace);
+            lock (logLock)
+            {
+                if (writer == null) return;
+                writer.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] [" + type + "] " + message);
+                if (type == LogType.Error || type == LogType.Exception)
+                    writer.WriteLine(stackTrace);
+            }
         }
         catch { }
     }
